@@ -1,12 +1,17 @@
 """Legion Go Charge Limit - Decky Loader backend.
 
-Toggles the Legion Go's firmware 80% charge limit through the ACPI WMI method
-\\_SB.GZFD.WMAE (feature id 0x03010001) using the out-of-tree `acpi_call`
-kernel module (/proc/acpi/call). The method and feature id were identified from
-Handheld Daemon's src/adjustor/core/lenovo.py (hhd-dev/hhd).
+Two ways to limit charging, picked automatically:
+
+1. If the kernel exposes a sysfs threshold (charge_control_end_threshold), use
+   it. That allows an adjustable limit (slider).
+2. Otherwise toggle the Legion Go's firmware 80% limit through the ACPI WMI
+   method \\_SB.GZFD.WMAE (feature id 0x03010001) using the out-of-tree
+   `acpi_call` module (/proc/acpi/call). The method and feature id were
+   identified from Handheld Daemon's src/adjustor/core/lenovo.py (hhd-dev/hhd).
 """
 
 import asyncio
+import glob
 import json
 import os
 import re
@@ -25,6 +30,15 @@ METHOD = r"\_SB.GZFD.WMAE"
 FEATURE_ID = 0x03010001
 REAPPLY_EVERY = 300  # seconds; re-assert the limit periodically while enabled
 RESUME_GAP = 15      # seconds of suspend (wall clock vs monotonic) = "resumed"
+CHECK_EVERY = 60     # seconds between firmware read-back checks
+WATCH_INTERVAL = 5   # seconds between watcher ticks
+LIMIT_MIN, LIMIT_MAX = 50, 100  # slider range; 100 = limit off
+
+POWER_SUPPLY = os.environ.get("CLC_POWER_SUPPLY", "/sys/class/power_supply")
+OS_RELEASE = os.environ.get("CLC_OS_RELEASE", "/etc/os-release")
+DMI_DIR = os.environ.get("CLC_DMI", "/sys/class/dmi/id")
+PROC_DIR = os.environ.get("CLC_PROC", "/proc")
+THRESHOLD_FILES = ("charge_control_end_threshold", "charge_stop_threshold")
 
 
 # ---------------------------------------------------------------- helpers ---
@@ -93,19 +107,77 @@ def _settings_path() -> str:
     return os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 
 
-def _load_enabled():
+def _load_settings():
+    """Returns (enabled|None, threshold|None)."""
     try:
         with open(_settings_path()) as f:
-            v = json.load(f).get("enabled")
-            return None if v is None else bool(v)
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        return None, None
+    e = d.get("enabled")
+    t = d.get("threshold")
+    if not (isinstance(t, int) and not isinstance(t, bool) and LIMIT_MIN <= t <= LIMIT_MAX):
+        t = None
+    return (None if e is None else bool(e)), t
+
+
+def _save_settings(enabled, threshold):
+    os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
+    with open(_settings_path(), "w") as f:
+        json.dump({"enabled": bool(enabled), "threshold": threshold}, f)
+
+
+# ------------------------------------------------------------ sysfs / info ---
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
     except Exception:  # noqa: BLE001
         return None
 
 
-def _save_enabled(enabled: bool):
-    os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
-    with open(_settings_path(), "w") as f:
-        json.dump({"enabled": bool(enabled)}, f)
+def _sysfs_path():
+    for bat in sorted(glob.glob(os.path.join(POWER_SUPPLY, "BAT*"))):
+        for name in THRESHOLD_FILES:
+            p = os.path.join(bat, name)
+            if os.path.exists(p):
+                return p
+    return None
+
+
+def _write_sysfs(path, value):
+    with open(path, "w") as f:
+        f.write(str(int(value)))
+
+
+def _battery_info():
+    """(capacity|None, status|None, ac_online|None)"""
+    cap = status = ac = None
+    for d in sorted(glob.glob(os.path.join(POWER_SUPPLY, "*"))):
+        t = _read_text(os.path.join(d, "type"))
+        if t == "Battery" and cap is None:
+            c = _read_text(os.path.join(d, "capacity"))
+            cap = int(c) if c and c.isdigit() else None
+            status = _read_text(os.path.join(d, "status"))
+        elif t in ("Mains", "USB"):
+            o = _read_text(os.path.join(d, "online"))
+            if o is not None:
+                ac = bool(ac) or o == "1"
+    return cap, status, ac
+
+
+def _os_info():
+    info = {"version": None, "build": None, "kernel": os.uname().release}
+    try:
+        with open(OS_RELEASE) as f:
+            for line in f:
+                for key, name in (("VERSION_ID=", "version"), ("BUILD_ID=", "build")):
+                    if line.startswith(key):
+                        info[name] = line.split("=", 1)[1].strip().strip('"')
+    except Exception:  # noqa: BLE001
+        pass
+    return info
 
 
 # ------------------------------------------------------------------ state ---
@@ -115,7 +187,9 @@ def _save_enabled(enabled: bool):
 
 class _S:
     enabled = None      # None = user never configured it; don't touch hardware
+    threshold = None    # chosen limit in percent (80 for the plain toggle)
     last_error = None
+    last_applied = None
     task = None
     lock = None
 
@@ -132,25 +206,75 @@ async def _run(cmd: str) -> str:
 
 
 async def _apply(enabled: bool):
-    decky.logger.info(f"Setting 80% charge limit -> {enabled}")
+    decky.logger.info(f"Setting 80% charge limit (ACPI) -> {enabled}")
     await _run(_set_cmd(enabled))
 
 
+def _desired_threshold() -> int:
+    if _S.threshold is not None:
+        return _S.threshold
+    return 80 if _S.enabled else 100
+
+
+async def _apply_current():
+    """Push the saved setting to the hardware via whichever interface exists."""
+    p = _sysfs_path()
+    if p:
+        v = _desired_threshold()
+        decky.logger.info(f"Setting charge threshold (sysfs) -> {v}%")
+        await asyncio.get_running_loop().run_in_executor(None, _write_sysfs, p, v)
+    else:
+        await _apply(bool(_S.enabled))
+    _S.last_applied = time.time()
+
+
+async def _read_hw():
+    """What the firmware currently reports: {'mode', 'threshold', 'enabled'}."""
+    p = _sysfs_path()
+    if p:
+        v = _read_text(p)
+        t = int(v) if v and v.isdigit() else None
+        return {"mode": "sysfs", "threshold": t, "enabled": None if t is None else t < 100}
+    out = await _run(_get_cmd())
+    return {"mode": "acpi", "threshold": None, "enabled": _parse_enabled(out)}
+
+
+def _drifted(hw) -> bool:
+    if hw["mode"] == "sysfs":
+        return hw["threshold"] is not None and hw["threshold"] != _desired_threshold()
+    return hw["enabled"] is not None and hw["enabled"] != bool(_S.enabled)
+
+
 async def _status(error=None):
-    hw = None
+    loop = asyncio.get_running_loop()
     err = error
+    hw = hw_t = None
+    mode = "sysfs" if _sysfs_path() else "acpi"
     if not _I.running:
         try:
-            hw = _parse_enabled(await _run(_get_cmd()))
+            r = await _read_hw()
+            hw, hw_t = r["enabled"], r["threshold"]
         except Exception as e:  # noqa: BLE001
             err = err or str(e)
+    cap, bstat, ac = await loop.run_in_executor(None, _battery_info)
+    if _S.enabled is not None:
+        thr = _desired_threshold()
+    else:
+        thr = hw_t if hw_t else 100
     return {
         "enabled": bool(_S.enabled),
         "configured": _S.enabled is not None,
+        "mode": mode,
+        "threshold": thr,
         "hardware": hw,
+        "hardware_threshold": hw_t,
         "error": err,
-        "module_missing": not os.path.exists(ACPI_CALL),
-        "readonly": await asyncio.get_running_loop().run_in_executor(None, _readonly_state),
+        "module_missing": mode == "acpi" and not os.path.exists(ACPI_CALL),
+        "readonly": await loop.run_in_executor(None, _readonly_state),
+        "battery": {"capacity": cap, "status": bstat},
+        "ac": ac,
+        "system": _os_info(),
+        "last_applied": _S.last_applied,
         "install": {
             "running": _I.running,
             "ok": _I.ok,
@@ -169,6 +293,18 @@ def _extract_enabled(args, kwargs, key="enabled"):
             return bool(a[key])
     for a in args:
         if isinstance(a, bool):
+            return a
+    raise ValueError(f"no '{key}' value in call args={args!r} kwargs={kwargs!r}")
+
+
+def _extract_int(args, kwargs, key):
+    if key in kwargs:
+        return int(kwargs[key])
+    for a in args:
+        if isinstance(a, dict) and key in a:
+            return int(a[key])
+    for a in args:
+        if isinstance(a, int) and not isinstance(a, bool):
             return a
     raise ValueError(f"no '{key}' value in call args={args!r} kwargs={kwargs!r}")
 
@@ -193,7 +329,6 @@ def _set_readonly(locked: bool):
                        capture_output=True, text=True, timeout=60, env=_clean_env())
     if r.returncode != 0:
         raise RuntimeError(f"steamos-readonly failed: {(r.stdout + r.stderr).strip()[:200]}")
-
 
 
 # ------------------------------------------------------------- installer ---
@@ -296,7 +431,7 @@ async def _install():
         _I.step = "Done"
         _log("acpi_call installed and loaded.")
         if _S.enabled is not None:
-            await _apply(_S.enabled)
+            await _apply_current()
     except Exception as e:  # noqa: BLE001
         _I.ok = False
         _I.step = f"Failed: {e}"
@@ -315,29 +450,211 @@ async def _install():
 
 
 async def _watch():
+    loop = asyncio.get_running_loop()
     last_wall, last_mono = time.time(), time.monotonic()
-    last_apply = 0.0
+    last_apply = last_check = 0.0
+    last_ac = None
     first = True
     while True:
         try:
-            if _S.enabled is not None:
+            if _S.enabled is not None and not _I.running:
                 now_wall, now_mono = time.time(), time.monotonic()
                 resumed = (now_wall - last_wall) - (now_mono - last_mono) > RESUME_GAP
-                periodic = _S.enabled and (now_mono - last_apply) > REAPPLY_EVERY
-                if first or resumed or periodic:
-                    if resumed:
+                _, _, ac = await loop.run_in_executor(None, _battery_info)
+                ac_changed = last_ac is not None and ac is not None and ac != last_ac
+                if ac is not None:
+                    last_ac = ac
+                reason = None
+                if first:
+                    reason = "startup"
+                elif resumed:
+                    reason = "resume"
+                elif ac_changed:
+                    reason = "power source changed"
+                elif now_mono - last_check > CHECK_EVERY:
+                    last_check = now_mono
+                    if _drifted(await _read_hw()):
+                        reason = "firmware setting drifted"
+                    elif _S.enabled and now_mono - last_apply > REAPPLY_EVERY:
+                        reason = "periodic"
+                if reason:
+                    if reason in ("resume", "power source changed"):
                         await asyncio.sleep(3)  # let firmware/ACPI settle
-                    await _apply(_S.enabled)
+                    if reason != "periodic":
+                        decky.logger.info(f"Re-applying charge limit: {reason}")
+                    await _apply_current()
                     _S.last_error = None
-                    last_apply = time.monotonic()
+                    last_apply = last_check = time.monotonic()
                     first = False
         except Exception as e:  # noqa: BLE001
             _S.last_error = str(e)
             decky.logger.error(f"watcher: {e}")
-            last_apply = time.monotonic()  # don't hammer on failure
+            last_apply = last_check = time.monotonic()  # don't hammer on failure
             first = False
         last_wall, last_mono = time.time(), time.monotonic()
-        await asyncio.sleep(5)
+        await asyncio.sleep(WATCH_INTERVAL)
+
+
+# ------------------------------------------------------- check + diagnostics ---
+
+def _sh_out(cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_clean_env())
+        return (r.stdout + r.stderr).strip(), r.returncode
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}", -1
+
+
+def _plugin_version() -> str:
+    dirs = [getattr(decky, "DECKY_PLUGIN_DIR", None), os.path.dirname(os.path.abspath(__file__))]
+    for d in dirs:
+        if not d:
+            continue
+        try:
+            with open(os.path.join(d, "package.json")) as f:
+                return str(json.load(f).get("version"))
+        except Exception:  # noqa: BLE001
+            continue
+    return "unknown"
+
+
+def _check_acpi_blocking():
+    """Step-by-step explanation of why acpi_call is or isn't usable."""
+    steps = []
+
+    def add(name, ok, detail=""):
+        steps.append({"name": name, "ok": ok, "detail": (detail or "")[:300]})
+
+    rel = os.uname().release
+    present = os.path.exists(ACPI_CALL)
+    add("/proc/acpi/call exists", present, ACPI_CALL)
+    modprobe_ok = None
+    modprobe_out = ""
+    if not present:
+        modprobe_out, rc = _sh_out(["modprobe", "acpi_call"])
+        modprobe_ok = rc == 0
+        add("modprobe acpi_call", modprobe_ok, modprobe_out or ("ok" if modprobe_ok else "failed"))
+        present = os.path.exists(ACPI_CALL)
+        add("/proc/acpi/call exists after modprobe", present)
+    built = None
+    if not present:
+        out, rc = _sh_out(["modinfo", "-n", "acpi_call"])
+        built = rc == 0
+        add(f"module is built for this kernel ({rel})", built, out)
+        dk, _ = _sh_out(["dkms", "status"])
+        lines = [l for l in dk.splitlines() if "acpi_call" in l]
+        add("dkms knows acpi_call", any("installed" in l for l in lines), "; ".join(lines) or "no acpi_call entry")
+        add("kernel headers present", os.path.exists(f"/usr/lib/modules/{rel}/build"))
+    ok = False
+    if present:
+        try:
+            out = _acpi(_get_cmd())
+            add("ACPI read call works", True, out)
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            add("ACPI read call works", False, str(e))
+    if ok:
+        hint = "acpi_call works."
+    elif present:
+        hint = ("The module is loaded but the ACPI call failed. This device may not support "
+                "this call; save diagnostics and open an issue.")
+    elif built is False:
+        hint = f"The module isn't built for kernel {rel} (a SteamOS update removes it). Press Install acpi_call."
+    elif modprobe_ok is False:
+        hint = "The module exists but won't load. See the modprobe message above and include it in an issue."
+    else:
+        hint = "The module still isn't available. Save diagnostics and open an issue."
+    return {"ok": ok, "steps": steps, "hint": hint}
+
+
+def _hhd_processes():
+    found = set()
+    try:
+        for name in os.listdir(PROC_DIR):
+            if name.isdigit():
+                c = _read_text(os.path.join(PROC_DIR, name, "comm"))
+                if c and c.startswith("hhd"):
+                    found.add(c)
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(found)
+
+
+def _tail(path, n=40):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().splitlines()[-n:]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _collect_blocking():
+    rel = os.uname().release
+    dmi = {k: _read_text(os.path.join(DMI_DIR, k)) for k in
+           ("sys_vendor", "product_name", "product_version", "bios_vendor", "bios_version", "bios_date")}
+    supplies = []
+    for d in sorted(glob.glob(os.path.join(POWER_SUPPLY, "*"))):
+        supplies.append(f"{os.path.basename(d)}={_read_text(os.path.join(d, 'type'))}")
+    modules = _read_text(os.path.join(PROC_DIR, "modules")) or ""
+    dk, _ = _sh_out(["dkms", "status"])
+    try:
+        free = shutil.disk_usage("/").free // 2 ** 20
+    except Exception:  # noqa: BLE001
+        free = None
+    return {
+        "dmi": dmi,
+        "supplies": supplies,
+        "loaded": any(l.startswith("acpi_call ") for l in modules.splitlines()),
+        "dkms": [l for l in dk.splitlines() if "acpi_call" in l],
+        "headers": os.path.exists(f"/usr/lib/modules/{rel}/build"),
+        "hhd": _hhd_processes(),
+        "free_mib": free,
+        "plugin_log": _tail(getattr(decky, "DECKY_PLUGIN_LOG", "") or ""),
+    }
+
+
+async def _make_diagnostics():
+    loop = asyncio.get_running_loop()
+    st = await _status(_S.last_error)
+    b = await loop.run_in_executor(None, _collect_blocking)
+    raw = "n/a"
+    if st["mode"] == "acpi":
+        try:
+            raw = await _run(_get_cmd())
+        except Exception as e:  # noqa: BLE001
+            raw = f"ERROR: {e}"
+    d = b["dmi"]
+    sysinfo = st["system"]
+    age = f"{int(time.time() - st['last_applied'])}s ago" if st["last_applied"] else "never"
+    key = [
+        f"plugin: v{_plugin_version()}",
+        f"device: {d['sys_vendor']} {d['product_name']} ({d['product_version']}), BIOS {d['bios_version']} {d['bios_date']}",
+        f"SteamOS: {sysinfo['version']} (build {sysinfo['build']}), kernel {sysinfo['kernel']}",
+        f"mode: {st['mode']}" + (f" ({_sysfs_path()})" if st["mode"] == "sysfs" else ""),
+        f"saved setting: enabled={_S.enabled} threshold={_S.threshold}",
+        f"firmware reports: enabled={st['hardware']} threshold={st['hardware_threshold']}",
+        f"last applied: {age}; last error: {st['error']}",
+        f"battery: {st['battery']['capacity']}% {st['battery']['status']}; plugged in: {st['ac']}",
+        f"acpi_call: file={os.path.exists(ACPI_CALL)} loaded={b['loaded']} headers={b['headers']} dkms={b['dkms'] or 'none'}",
+        f"hhd running: {b['hhd'] or 'no'}",
+        f"steamos-readonly: {'locked' if st['readonly'] else 'UNLOCKED' if st['readonly'] is False else 'unknown'}; free on /: {b['free_mib']} MiB",
+    ]
+    text = "\n".join(
+        ["Legion Go Charge Limit diagnostics",
+         "generated: " + time.strftime("%Y-%m-%d %H:%M:%S %z"), ""]
+        + key
+        + ["power supplies: " + ", ".join(b["supplies"]), f"acpi read (raw): {raw}",
+           "", "--- install log (last 40) ---"] + list(_I.log)[-40:]
+        + ["", "--- plugin log (last 40) ---"] + b["plugin_log"]
+    )
+    text = re.sub(r"/home/[^/\s]+", "/home/USER", text)  # keep usernames out of public reports
+    key = [re.sub(r"/home/[^/\s]+", "/home/USER", k) for k in key]
+    path = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "diagnostics.txt")
+    os.makedirs(decky.DECKY_PLUGIN_LOG_DIR, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text + "\n")
+    os.chmod(path, 0o644)
+    return {"path": path, "summary": key}
 
 
 # ----------------------------------------------------------------- plugin ---
@@ -348,17 +665,41 @@ class Plugin:
     async def get_status(self, *args, **kwargs):
         return await _status(_S.last_error)
 
+    async def _commit(self, enabled, threshold):
+        old = (_S.enabled, _S.threshold)
+        _S.enabled, _S.threshold = enabled, threshold
+        try:
+            await _apply_current()
+            _save_settings(_S.enabled, _S.threshold)
+            _S.last_error = None
+        except Exception:
+            _S.enabled, _S.threshold = old
+            raise
+
     async def set_limit(self, *args, **kwargs):
+        """Plain on/off toggle (80% when on)."""
         try:
             # `self` itself is included in the search in case Decky shifted args
             enabled = _extract_enabled((self,) + args, kwargs)
-            await _apply(enabled)
-            _S.enabled = enabled
-            _save_enabled(enabled)
-            _S.last_error = None
+            await Plugin._commit(self, enabled, 80 if enabled else 100)
             return await _status()
         except Exception as e:  # noqa: BLE001
             decky.logger.error(f"set_limit failed: {e}")
+            _S.last_error = str(e)
+            return await _status(str(e))
+
+    async def set_threshold(self, *args, **kwargs):
+        """Adjustable limit; only when the kernel exposes a sysfs threshold."""
+        try:
+            if not _sysfs_path():
+                raise RuntimeError("This device has no adjustable charge threshold; use the 80% toggle")
+            v = _extract_int((self,) + args, kwargs, "threshold")
+            if not LIMIT_MIN <= v <= LIMIT_MAX:
+                raise ValueError(f"threshold must be {LIMIT_MIN}-{LIMIT_MAX}")
+            await Plugin._commit(self, v < 100, v)
+            return await _status()
+        except Exception as e:  # noqa: BLE001
+            decky.logger.error(f"set_threshold failed: {e}")
             _S.last_error = str(e)
             return await _status(str(e))
 
@@ -373,6 +714,35 @@ class Plugin:
             decky.logger.error(f"set_unlocked failed: {e}")
             return await _status(str(e))
 
+    async def check_acpi(self, *args, **kwargs):
+        """Manual acpi_call detection check; re-applies the saved setting if it now works."""
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(None, _check_acpi_blocking)
+            if result["ok"] and _S.enabled is not None and not _sysfs_path():
+                try:
+                    await _apply_current()
+                    _S.last_error = None
+                except Exception as e:  # noqa: BLE001
+                    _S.last_error = str(e)
+            st = await _status(_S.last_error)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.error(f"check_acpi failed: {e}")
+            result = {"ok": False, "steps": [], "hint": f"Check failed: {e}"}
+            st = await _status(str(e))
+        st["check"] = result
+        return st
+
+    async def run_diagnostics(self, *args, **kwargs):
+        try:
+            st = await _status(_S.last_error)
+            st["diagnostics"] = await _make_diagnostics()
+            return st
+        except Exception as e:  # noqa: BLE001
+            decky.logger.error(f"diagnostics failed: {e}")
+            st = await _status(str(e))
+            st["diagnostics"] = {"path": None, "summary": [f"Could not save diagnostics: {e}"]}
+            return st
+
     async def start_install(self, *args, **kwargs):
         if not _I.running and not os.path.exists(ACPI_CALL):
             _I.log.clear()
@@ -383,8 +753,10 @@ class Plugin:
     # lifecycle
 
     async def _main(self, *args, **kwargs):
-        _S.enabled = _load_enabled()
-        decky.logger.info(f"Legion Go Charge Limit started (saved state: {_S.enabled})")
+        _S.enabled, _S.threshold = _load_settings()
+        decky.logger.info(
+            f"Legion Go Charge Limit started (saved: enabled={_S.enabled}, threshold={_S.threshold}, "
+            f"sysfs={'yes' if _sysfs_path() else 'no'})")
         _S.task = asyncio.create_task(_watch())
 
     async def _unload(self, *args, **kwargs):
