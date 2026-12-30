@@ -1,5 +1,7 @@
 # Legion Go Charge Limit
 
+[![Listed on DeckyHub](https://img.shields.io/badge/Listed_on-DeckyHub-1d75cc)](https://deckyhub.com/plugins/decky-legion-go-charge-limit.html)
+
 A [Decky Loader](https://decky.xyz) plugin that limits the Lenovo Legion Go's
 battery charge on SteamOS, from the Quick Access menu.
 
@@ -29,6 +31,8 @@ plugin uses whichever interface your system offers:
 ## Compatibility
 
 - Lenovo Legion Go (1st gen, 83E1) on SteamOS
+- Verified on SteamOS 3.9.10 (kernel 7.2.15): the ACPI path works, and the battery
+  charges and stops at 80% on the charger
 - Not tested on Legion Go S / Go 2, Bazzite, or other distros
 - Decky Loader; the frontend uses the older plugin format
 
@@ -97,6 +101,13 @@ reinstall it (a SteamOS update is what removes it).
 The battery will not discharge down to the limit by itself. If it's already
 above the limit when you set it, it simply won't charge any further.
 
+It may also not resume charging right below the limit. On the author's Go, a
+plugged-in battery sitting at 75% showed "Not charging", and after discharging to
+69% it charged normally and stopped at 80%. That looks like the firmware waiting
+for the level to drop a few percent before it charges again, which is normal for
+charge limiters. The exact restart level isn't documented, so treat "a little below
+the limit" as the rule.
+
 ### Unlock system partition toggle
 
 The **System** section has a switch that runs `steamos-readonly disable` /
@@ -147,6 +158,7 @@ than 300 MiB is free on the system partition. The full log is saved as
 | `acpi_call kernel module not available` | Press **Check acpi_call** to see why. If the module isn't built for your kernel, press **Install acpi_call** |
 | Install fails | Read the log lines in the panel. The full log is `install.log` in the plugin's log folder under `~/homebrew/logs/` |
 | "Firmware state: unknown" | The call failed or the read-back couldn't be parsed. Read the error text under the control |
+| Plugged in but "Not charging" a few percent below the limit | Normal. The firmware waits for the level to fall a bit before charging again |
 | Battery sits at 82%, 90%, etc. instead of the limit | See "Limit not holding" below |
 | Limit keeps changing back | Something else is controlling it (hhd's charge-limit setting, or SteamOS' own). Turn that one off |
 | System toggle says "State unknown" | Open an issue with the output of `steamos-readonly status` |
@@ -155,8 +167,9 @@ than 300 MiB is free on the system partition. The full log is saved as
 
 Work through these in order:
 
-1. **Was the battery already above the limit when you set it?** Then it
-   won't charge, but it also won't drop. Use it down below the limit first.
+1. **Was the battery already above the limit, or just under it?** Above, it won't
+   charge and also won't drop. Just under, it may wait before charging again.
+   Use it down 10% or more below the limit, then plug in and watch.
 2. **Is the panel showing an error or an acpi_call warning?** A SteamOS update
    may have removed the module. Reinstall it from the plugin.
 3. **Is another tool controlling the limit?** hhd, Valve's own setting or a
